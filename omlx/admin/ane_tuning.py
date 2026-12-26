@@ -3866,39 +3866,6 @@ _Q4_CAUSAL_SHARED_SLOT = 3
 
 async def _run_qwen4_tuning(run: ANETuningRun, engine_pool: Any) -> None:
     try:
-        from ..custom_kernels.nax import is_nax_available
-
-        nax = is_nax_available()
-    except Exception:
-        nax = False
-
-    if nax:
-        reason = "Qwen4 ANE prefill is disabled on NAX GPUs"
-        logger.info("ANE tuning for %s skipped: %s", run.request.model_id, reason)
-        for result in run.results:
-            result["state"] = "skipped"
-            result["error"] = reason
-        run.recommendation = {
-            "backend": "qwen4",
-            "enabled": False,
-            "dual_ane": False,
-            "causal_pipeline": False,
-            "mlp_fraction": 0.0,
-            "shared_fraction": 0.0,
-            "gdn_enabled": False,
-            "gdn_fraction": 0.0,
-            "processing_tps": None,
-            "speedup_percent": None,
-            "sequence_length": run.request.sequence_length,
-            "tail_padding_min_tokens": 0,
-        }
-        run.status = "completed"
-        run.phase = "completed"
-        run.current = run.total
-        run.message = f"{reason}; GPU-only recommended"
-        return
-
-    try:
         from ..custom_kernels.quant_matmul import ane as fast
 
         runtime_available = fast.ane_available()

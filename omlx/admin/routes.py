@@ -2589,7 +2589,7 @@ def _model_options(model_info: dict, settings) -> dict:
     ane_backend = (
         None if model_info.get("is_helper") or oqh else ane_prefill_backend(model_type)
     )
-    if ane_backend in ("mistral5", "qwen4"):
+    if ane_backend == "mistral5":
         try:
             from ..custom_kernels.nax import is_nax_available
 
@@ -9862,17 +9862,14 @@ async def start_ane_tuning(
         )
 
     resolved_backend = ane_prefill_backend(entry.config_model_type)
-    if resolved_backend in ("mistral5", "qwen4"):
+    if resolved_backend == "mistral5":
         try:
             from ..custom_kernels.nax import is_nax_available
 
             if is_nax_available():
-                label = (
-                    "Mistral Large 5" if resolved_backend == "mistral5" else "Qwen4"
-                )
                 raise HTTPException(
                     status_code=400,
-                    detail=f"{label} ANE prefill is disabled on NAX GPUs.",
+                    detail="Mistral Large 5 ANE prefill is disabled on NAX GPUs.",
                 )
         except HTTPException:
             raise

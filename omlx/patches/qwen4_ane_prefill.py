@@ -27,7 +27,9 @@ affine checkpoints (including mixed-bit ``oQ4e`` / ``oQ6e`` / ``oQ8e``):
 - **Single-chunk prefill (``L == T``):**
   - Reuses the exact same async Attn-In bank (``ane_dual_launch`` /
     ``ane_dual_consume`` over rotating slots ``0..3``) with zero extra ANE RAM.
-- Explicitly disabled on NAX GPUs (M5+) where GPU-only / NAX paths win.
+- Opt-in on both non-NAX (M1–M4) and NAX (M5+) Macs; use the ANE split tuner to
+  measure whether ANE causal prefill beats GPU-only on a given chip (e.g.
+  10-core M5 Air benefits substantially while wider NAX GPUs may prefer GPU-only).
 - Decode, speculative verify, multimodal MRoPE / ``inputs_embeds``, and
   ``row_exact_mode`` bypass ANE completely.
 """
@@ -43,7 +45,6 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..custom_kernels.nax import is_nax_available
 from ..custom_kernels.quant_matmul import ane as ane_fast
 from .qwen35_ane_prefill import (
     _ANE_BANK_RETRY_SETTLE_SECONDS,
@@ -1118,11 +1119,6 @@ def enable_qwen4_ane_prefill(
     modules (attention + shared_expert layers), or ``0`` if ineligible.
     """
     disable_qwen4_ane_prefill(model)
-
-    if is_nax_available():
-        logger.info("Qwen4 ANE prefill skipped: disabled on NAX GPUs")
-        _record_status(model, sequence_length=sequence_length, nax_excluded=True)
-        return 0
 
     if (
         not ane_fast.ane_available()
