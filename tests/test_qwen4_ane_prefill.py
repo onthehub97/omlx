@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for Qwen4 ANE prefill: causal 2-chunk stagger, multi-quant parity, NAX exclusion, scheduler, and tuner."""
+"""Tests for Qwen4 ANE prefill: causal 2-chunk stagger, multi-quant parity, NAX support, scheduler, and tuner."""
 
 from __future__ import annotations
 
@@ -332,7 +332,6 @@ def _install_fake_ane(
         ane_dual_consume=_dual_consume,
     )
     monkeypatch.setattr(mod, "ane_fast", fake_fast)
-    monkeypatch.setattr(mod, "is_nax_available", lambda: False)
     monkeypatch.setattr(mod, "_ane_bank_memory_headroom_ok", lambda: True)
     monkeypatch.setattr(mod, "_MIN_SEQUENCE_LENGTH", 64)
     monkeypatch.setattr(mod, "_SEQUENCE_ALIGNMENT", 64)
@@ -340,7 +339,7 @@ def _install_fake_ane(
 
 
 # ---------------------------------------------------------------------------
-# 1. Settings, capability metadata, validation & NAX exclusion
+# 1. Settings, capability metadata, validation & NAX opt-in support
 # ---------------------------------------------------------------------------
 
 
@@ -395,26 +394,29 @@ def test_qwen4_settings_defaults_and_validation():
         validate_ane_prefill(s_bad_seq.to_dict(), "qwen4_moe")
 
 
-def test_qwen4_nax_exclusion_loader_and_options(monkeypatch):
+def test_qwen4_nax_allowed_loader_and_options(monkeypatch):
     import omlx.custom_kernels.nax as nax_mod
-    import omlx.patches.qwen4_ane_prefill as mod
 
     model = _tiny_qwen4_model(bits=8, group_size=64)
-    monkeypatch.setattr(mod, "is_nax_available", lambda: True)
+    _install_fake_ane(monkeypatch)
     monkeypatch.setattr(nax_mod, "is_nax_available", lambda: True)
 
-    count = enable_qwen4_ane_prefill(model, sequence_length=1024)
-    assert count == 0
+    count = enable_qwen4_ane_prefill(model, sequence_length=64, dual_ane=False)
+    assert count == 4
     status = qwen4_ane_prefill_status(model)
-    assert status["configured"] is False
-    assert status["nax_excluded"] is True
+    assert status["configured"] is True
+    assert status["nax_excluded"] is False
     assert status["backend"] == "qwen4"
+    disable_qwen4_ane_prefill(model)
 
-    opts = _model_options(
+    opts_nax = _model_options(
         {"config_model_type": "qwen4_moe", "model_path": "/tmp/q4"},
         ModelSettings().to_dict(),
     )
-    assert opts["ane_prefill_backend"] is None
+    assert opts_nax["ane_prefill_backend"] == "qwen4"
+    assert opts_nax["ane_prefill_default_fraction"] == 0.0
+    assert opts_nax["ane_prefill_default_gdn_fraction"] == 1.0
+    assert opts_nax["ane_prefill_default_shared_fraction"] == 0.0
 
     monkeypatch.setattr(nax_mod, "is_nax_available", lambda: False)
     opts_non_nax = _model_options(
@@ -422,9 +424,6 @@ def test_qwen4_nax_exclusion_loader_and_options(monkeypatch):
         ModelSettings().to_dict(),
     )
     assert opts_non_nax["ane_prefill_backend"] == "qwen4"
-    assert opts_non_nax["ane_prefill_default_fraction"] == 0.0
-    assert opts_non_nax["ane_prefill_default_gdn_fraction"] == 1.0
-    assert opts_non_nax["ane_prefill_default_shared_fraction"] == 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -696,7 +695,7 @@ def test_scheduler_detects_qwen4_prefill_floor():
 
 
 # ---------------------------------------------------------------------------
-# 4. Tuner unit tests (flow + NAX exclusion + candidate settings)
+# 4. Tuner unit tests (flow + NAX empirical tuning + candidate settings)
 # ---------------------------------------------------------------------------
 
 
@@ -732,27 +731,78 @@ def test_qwen4_tuner_settings_and_full_flow(monkeypatch):
     assert s.qwen35_ane_prefill_causal_pipeline is True
     assert s.qwen35_ane_prefill_cpu_enabled is False
 
-    # Test NAX exclusion in _run_qwen4_tuning
-    monkeypatch.setattr(nax_mod, "is_nax_available", lambda: True)
-    pool = MagicMock()
-    run_nax = create_run(req)
-    assert run_nax.total == 4
-    asyncio.run(run_tuning(run_nax, pool))
-    assert run_nax.status == "completed"
-    assert run_nax.recommendation["backend"] == "qwen4"
-    assert run_nax.recommendation["enabled"] is False
-
-    # Test full non-NAX flow picking fastest causal candidate
-    monkeypatch.setattr(nax_mod, "is_nax_available", lambda: False)
-    monkeypatch.setattr(
-        tuning_mod.hardware, "get_chip_name", lambda: "Apple M3 Ultra"
-    )
     import omlx.custom_kernels.quant_matmul.ane as ane_mod
 
     monkeypatch.setattr(ane_mod, "ane_available", lambda: True)
     monkeypatch.setattr(ane_mod, "ane_bank_compiler_available", lambda: True)
     monkeypatch.setattr(ane_mod, "ane_fw_events_available", lambda: True)
     monkeypatch.setattr(ane_mod, "has_symbol", lambda _name: True)
+
+    # Test NAX host empirical tuning: picks Causal 2-chunk when ANE beats GPU (e.g. M5 Air)
+    monkeypatch.setattr(nax_mod, "is_nax_available", lambda: True)
+    monkeypatch.setattr(tuning_mod.hardware, "get_chip_name", lambda: "Apple M5")
+    nax_win_tps = {
+        "GPU only": 655.1,
+        "Single-chunk ANE": 700.0,
+        "Causal 2-chunk pipeline": 795.9,
+        "Causal 2-chunk + FP16 shared": 640.0,
+    }
+
+    async def _fake_measure_nax_win(_run, _pool, _base, c: _Candidate):
+        tps = nax_win_tps[c.label]
+        return {
+            **tuning_mod.asdict(c),
+            "processing_tps": tps,
+            "samples": [tps, tps],
+            "_profile": {},
+        }
+
+    monkeypatch.setattr(tuning_mod, "_measure_candidate", _fake_measure_nax_win)
+    nax_settings_mgr = MagicMock()
+    nax_settings_mgr.get_settings.return_value = ModelSettings(qwen35_ane_prefill_dual_ane=False)
+    nax_pool = SimpleNamespace(
+        _settings_manager=nax_settings_mgr,
+        get_loaded_model_ids=lambda: [],
+        _unload_engine=AsyncMock(),
+    )
+    run_nax = create_run(req)
+    assert run_nax.total == 4
+    asyncio.run(run_tuning(run_nax, nax_pool))
+    assert run_nax.status == "completed"
+    assert run_nax.recommendation["backend"] == "qwen4"
+    assert run_nax.recommendation["enabled"] is True
+    assert run_nax.recommendation["causal_pipeline"] is True
+    assert run_nax.recommendation["shared_fraction"] == 0.0
+
+    # Test NAX host where GPU-only wins (e.g. wide M5 Max/Ultra): tuner recommends GPU-only
+    nax_gpu_win_tps = {
+        "GPU only": 4200.0,
+        "Single-chunk ANE": 3900.0,
+        "Causal 2-chunk pipeline": 4050.0,
+        "Causal 2-chunk + FP16 shared": 3950.0,
+    }
+
+    async def _fake_measure_nax_gpu_win(_run, _pool, _base, c: _Candidate):
+        tps = nax_gpu_win_tps[c.label]
+        return {
+            **tuning_mod.asdict(c),
+            "processing_tps": tps,
+            "samples": [tps, tps],
+            "_profile": {},
+        }
+
+    monkeypatch.setattr(tuning_mod, "_measure_candidate", _fake_measure_nax_gpu_win)
+    run_nax_gpu = create_run(req)
+    asyncio.run(run_tuning(run_nax_gpu, nax_pool))
+    assert run_nax_gpu.status == "completed"
+    assert run_nax_gpu.recommendation["backend"] == "qwen4"
+    assert run_nax_gpu.recommendation["enabled"] is False
+
+    # Test full non-NAX flow picking fastest causal candidate
+    monkeypatch.setattr(nax_mod, "is_nax_available", lambda: False)
+    monkeypatch.setattr(
+        tuning_mod.hardware, "get_chip_name", lambda: "Apple M3 Ultra"
+    )
 
     tps_by_label = {
         "GPU only": 2017.7,
